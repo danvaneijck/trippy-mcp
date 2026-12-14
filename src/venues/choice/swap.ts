@@ -67,6 +67,29 @@ export interface SwapResult {
   memo: string;
 }
 
+/**
+ * Whether `value` holds a `clmm_swap` hop anywhere, a CW20 send hook's base64
+ * `msg` included. A hook payload that cannot be read counts as one: it cannot
+ * be shown not to.
+ */
+function holdsClmmHop(value: unknown, depth = 0): boolean {
+  if (depth > 12 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => holdsClmmHop(v, depth + 1));
+  const obj = value as Record<string, unknown>;
+  if ("clmm_swap" in obj) return true;
+  const send = obj.send as { msg?: unknown } | undefined;
+  if (send && typeof send === "object" && typeof send.msg === "string") {
+    let inner: unknown;
+    try {
+      inner = JSON.parse(Buffer.from(send.msg, "base64").toString("utf8"));
+    } catch {
+      return true;
+    }
+    if (holdsClmmHop(inner, depth + 1)) return true;
+  }
+  return Object.values(obj).some((v) => holdsClmmHop(v, depth + 1));
+}
+
 export class ChoiceVenue {
   constructor(
     private readonly net: NetworkDef,
@@ -200,6 +223,14 @@ export class ChoiceVenue {
     const q = await this.quote(tokenIn, tokenOut, amountHuman, slippagePct);
     this.assertAggregatorTarget(q);
     this.assertPayloadMatchesRequest(q, tokenIn, amountHuman, await this.inputDecimals(tokenIn));
+    // Choice's CosmWasm CLMM pools (code id 2039) cannot be upgraded and are
+    // not swapped through, whatever route the SOR answers with.
+    if (holdsClmmHop(q.execute.msg)) {
+      throw new PolicyError(
+        "route swaps through a Choice CLMM pool; those swaps are disabled. Refusing to sign",
+        "try another pair or amount; XYK and orderbook routes still work",
+      );
+    }
 
     const spendUsd = await this.usdValueIn(tokenIn, amountHuman);
     this.policy.enforce({

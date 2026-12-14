@@ -169,3 +169,53 @@ describe("swap amount parsing", () => {
     await expect(venue(sorResponse()).swap(INJ, "x", "-1", 1)).rejects.toThrow(ToolError);
   });
 });
+
+describe("swap never routes through a Choice CLMM pool", () => {
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64");
+  const amm = { amm_swap: { pool_address: "inj1pool" } };
+  const book = { orderbook_swap: { target_denom: "x" } };
+  const clmm = { clmm_swap: { pool_address: "inj1pool" } };
+  const route = (...stages: unknown[][]) => ({
+    execute_route: {
+      stages: stages.map((path) => ({ splits: [{ percent: 100, path }] })),
+      minimum_receive: "1",
+    },
+  });
+  const cw20 = (msg: string) =>
+    sorResponse({
+      is_cw20_input: true,
+      contract: SHROOM_CW20,
+      msg: { send: { contract: AGG, amount: ASK_BASE, msg } },
+      funds: [],
+    });
+
+  it("signs an XYK and orderbook route", async () => {
+    const res = await venue(sorResponse({ msg: route([amm, book]) })).swap(INJ, "x", ASK, 1);
+    expect(res.status).toBe("dry-run");
+  });
+
+  it("refuses a CLMM hop in any stage", async () => {
+    for (const msg of [route([clmm]), route([amm, clmm]), route([clmm], [amm])]) {
+      await expect(venue(sorResponse({ msg })).swap(INJ, "x", ASK, 1)).rejects.toThrow(/CLMM/);
+    }
+  });
+
+  it("signs a CW20 send whose route is XYK", async () => {
+    const res = await venue(cw20(b64(route([amm])))).swap(SHROOM_CW20, "x", ASK, 1);
+    expect(res.status).toBe("dry-run");
+  });
+
+  it("refuses a CW20 send whose route has a CLMM hop", async () => {
+    await expect(venue(cw20(b64(route([amm], [clmm])))).swap(SHROOM_CW20, "x", ASK, 1)).rejects.toThrow(
+      PolicyError,
+    );
+  });
+
+  it("refuses a CW20 send whose route cannot be read", async () => {
+    await expect(venue(cw20("not base64 json!")).swap(SHROOM_CW20, "x", ASK, 1)).rejects.toThrow(/CLMM/);
+  });
+});
